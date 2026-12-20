@@ -3,6 +3,7 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { extractMCC } from "../core/categories";
 import {
   abs,
+  formatMoney,
   K,
   money,
   normalize,
@@ -781,16 +782,17 @@ function parseSberPDF(pages: PDFText[][], filename: string): Parsed {
     }
   }
   reconcile(result.operations, income, expense, currency, true);
-  if (opening + income - expense !== closing)
-    throw Error("Остатки Сбербанка не сошлись с итогами");
-  let expected = closing;
-  for (let i = 0; i < balances.length; i++) {
+  // Sber lists the newest transaction first. Verify every row from the opening balance.
+  let expected = opening;
+  for (let i = balances.length - 1; i >= 0; i--) {
+    expected += result.operations[i].amount;
     if (balances[i] !== expected)
       throw Error("Не сошёлся промежуточный остаток Сбербанка. Импорт отменён");
-    expected -= result.operations[i].amount;
   }
-  if (expected !== opening)
-    throw Error("Не сошёлся входящий остаток Сбербанка");
+  if (expected !== closing)
+    result.warnings.push(
+      `Конечный остаток в шапке выписки Сбербанка — ${formatMoney(closing, currency)}, по операциям — ${formatMoney(expected, currency)}. Разница — ${formatMoney(abs(closing - expected), currency)}. Проверь остаток в банке.`,
+    );
   return result;
 }
 function parsePayPDF(pages: PDFText[][], filename: string): Parsed {
