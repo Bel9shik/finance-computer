@@ -146,6 +146,51 @@ test("Sber reads unsigned debits, account amounts, bank categories and original 
   assert.ok(parsed.operations.every((o) => !o.bankID && !o.mcc));
 });
 
+test("Sber imports verified rows and records a warning for an incorrect closing summary", () => {
+  const pages = statement();
+  pages[0].find((item) => item.x === 520 && item.y === 710)!.str = "225,50";
+
+  const parsed = parsePDFPages(pages, "sber.pdf");
+  assert.deepEqual(
+    parsed.operations.map((o) => o.amount),
+    [-1000n, -4000n, 20000n, -3000n, -2000n],
+  );
+  assert.equal(parsed.warnings.length, 1);
+  assert.match(parsed.warnings[0], /225,50 ₽/);
+  assert.match(parsed.warnings[0], /200,00 ₽/);
+  assert.match(parsed.warnings[0], /Разница — 25,50 ₽/);
+
+  const ledger = emptyLedger();
+  append(ledger, parsed, "sber.pdf", "digest");
+  assert.equal(ledger.operations.length, 5);
+  assert.deepEqual(ledger.imports[0].warnings, parsed.warnings);
+});
+
+test("Sber warns even if the closing summary is just one cent too low", () => {
+  const pages = statement();
+  pages[0].find((item) => item.x === 520 && item.y === 710)!.str = "199,99";
+  pages[0].find((item) => item.str === "Российский рубль")!.str = "Евро";
+
+  const parsed = parsePDFPages(pages, "euro.pdf");
+  assert.equal(parsed.warnings.length, 1);
+  assert.match(parsed.warnings[0], /Разница — 0,01 EUR/);
+});
+
+test("Sber still rejects a bad row or total when the closing summary differs", () => {
+  for (const [x, y, value] of [
+    [530, 550, "199,99"], // Latest row agrees with the wrong summary.
+    [530, 450, "250,01"], // Last row before the page break.
+    [520, 740, "200,01"], // Income total.
+    [520, 725, "100,01"], // Expense total.
+    [520, 755, "99,99"], // Opening balance.
+  ] as const) {
+    const pages = statement();
+    pages[0].find((item) => item.x === 520 && item.y === 710)!.str = "199,99";
+    pages[0].find((item) => item.x === x && item.y === y)!.str = value;
+    assert.throws(() => parsePDFPages(pages, "broken.pdf"));
+  }
+});
+
 test("Sber uses only the account amount, not a foreign original-currency subline", () => {
   const pages = statement();
   pages[0].push(t("1,00 USD", 420, 539));

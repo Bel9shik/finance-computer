@@ -186,6 +186,7 @@ export function App({ store }: { store: LedgerStore }) {
           setLedger(store.ledger);
           messages.push(
             `${filename}: ${parsed.result.operations.length} операций`,
+            ...parsed.result.warnings,
           );
         } catch (e) {
           messages.push(String(e));
