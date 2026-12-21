@@ -1,30 +1,101 @@
 name: Build draft release
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/*release.py
+      - cross-platform/scripts/*release.py
   push:
+    branches: [main]
     tags: ["v*"]
+  # For a rebuild, select the existing release tag as the workflow ref.
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing release tag (must match all application versions)
-        required: true
-        default: v0.23.0
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
-  cancel-in-progress: false
-
-env:
-  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  group: release-${{ github.ref }}
+  queue: max
 
 jobs:
-  version:
+  test-release:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B .github/scripts/test_prepare_release.py -v
+      - run: python3 -B cross-platform/scripts/test_publish_release.py -v
+
+  prepare:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      pr: ${{ steps.merge.outputs.pr }}
+    steps:
+      - name: Require an existing tag for manual rebuilds
+        if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
+        run: |
+          echo '::error::Select a release tag, e.g. gh workflow run release.yml --ref v0.24.2'
+          exit 1
+      - name: Require a PR merged into main at this exact commit
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: merge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for delay in 0 5 15; do
+            sleep "$delay"
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+              jq -r --arg sha "$GITHUB_SHA" '[.[] | select(.merged_at and .base.ref == "main" and .merge_commit_sha == $sha)][0].number // empty')
+            if [[ "$pr" =~ ^[0-9]+$ ]]; then
+              echo "pr=$pr" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo 'No merged PR for this push. Skipping release.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@v4
+        if: steps.merge.outputs.pr
+        with:
+          fetch-depth: 0
+      # Tags pushed with GITHUB_TOKEN don't trigger another workflow. Build here.
+      - name: Create or reuse the version tag without pushing to main
+        if: steps.merge.outputs.pr
+        id: tag
+        env:
+          PR: ${{ steps.merge.outputs.pr }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          tag=$(python3 .github/scripts/prepare_release.py "$PR")
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+            echo "$tag is already published. Skipping rebuild." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Building $tag for PR #$PR" >> "$GITHUB_STEP_SUMMARY"
+
+  version:
+    needs: prepare
+    if: github.ref_type == 'tag' || needs.prepare.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag || github.ref_name }}
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ env.RELEASE_TAG }}
+      commit: ${{ steps.version.outputs.commit }}
+      pr: ${{ needs.prepare.outputs.pr }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,6 +125,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'version={version}\n')
           PY
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   desktop:
     needs: version
@@ -71,6 +143,7 @@ jobs:
     timeout-minutes: 90
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
     defaults:
       run:
         working-directory: cross-platform
@@ -78,7 +151,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -155,13 +229,15 @@ jobs:
       signed: ${{ steps.signing.outputs.signed }}
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
     defaults:
       run:
         working-directory: cross-platform
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -198,6 +274,7 @@ jobs:
           assert root.get(a + 'versionName') == os.environ['RELEASE_VERSION'], 'Wrong APK version'
           PY
       - name: Optionally restore existing Android signing identity
+        if: github.ref_type == 'tag'
         id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -234,7 +311,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Save unsigned APK for local signing (excluded from release assets)
-        if: steps.signing.outputs.signed == 'false'
+        if: steps.signing.outputs.signed != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: android-unsigned-for-local-signing-${{ env.RELEASE_TAG }}
@@ -250,13 +327,15 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
     defaults:
       run:
         working-directory: cross-platform
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -296,6 +375,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
+      PR: ${{ needs.version.outputs.pr }}
       ANDROID_SIGNED: ${{ needs.android.outputs.signed }}
     steps:
       - uses: actions/download-artifact@v4
@@ -305,22 +387,30 @@ jobs:
           merge-multiple: true
       - name: Add checksums after every platform passes
         working-directory: release-assets
-        run: sha256sum -- * > SHA256SUMS.txt
+        run: |
+          export LC_ALL=C
+          sha256sum -- * > SHA256SUMS.txt
       - name: Create or update draft only
         run: |
-          cat > release-notes.txt <<'EOF'
-          Production bundles built from the matching version tag; shared tests and desktop startup/offline probes passed before upload.
+          test "$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)" = "$RELEASE_COMMIT"
+          if [ -n "$PR" ]; then
+            printf 'Изменения в [PR #%s](%s/%s/pull/%s)\n\n' "$PR" "$GITHUB_SERVER_URL" "$GH_REPO" "$PR" > release-notes.txt
+          fi
+          cat >> release-notes.txt <<'EOF'
+          ## Какой файл скачать
 
-          macOS: universal Intel/Apple Silicon, ad-hoc signed; not Apple notarized.
-          Windows: x64 NSIS installer includes the offline WebView2 installer. CI startup checks run on Windows Server 2022; they do not certify Windows 10/11.
-          Linux: x64 DEB and AppImage, built and startup-checked on Ubuntu 22.04.
-          PWA: extracted files require HTTPS or localhost for installation; first installation needs access to that host, then the service worker caches the app for offline use.
-          iOS: unsigned compilation remains a separate manual workflow; no installable iOS release is included.
+          - **macOS 13+** — универсальный DMG для Apple Silicon и Intel. Локальная подпись без нотариализации Apple.
+          - **Windows x64** — установщик EXE с офлайн-установщиком WebView2, без подписи издателя. Запуск проверен на Windows Server 2022.
+          - **Linux x64** — пакеты DEB и AppImage проверены на Ubuntu 22.04.
+          - **PWA** — распакуйте ZIP на HTTPS-хостинге или localhost. После первой загрузки приложение работает офлайн. Нативного IPA для iPhone нет.
+
+          Контрольные суммы пакетов находятся в `SHA256SUMS.txt`.
           EOF
           if [ "$ANDROID_SIGNED" = true ]; then
-            printf '\nAndroid: arm64 APK signed with the existing release identity; final manifest has no INTERNET permission. Device runtime checks are separate.\n' >> release-notes.txt
+            printf '\n**Android 7+, arm64** — APK подписан прежним ключом. Разрешения INTERNET нет.\n' >> release-notes.txt
           else
-            printf '\nDRAFT INCOMPLETE: Android APK must be downloaded from the android-unsigned-for-local-signing workflow artifact, signed locally with the existing key, verified, and added here before publication. Regenerate SHA256SUMS.txt after adding it. Do not publish the unsigned APK.\n' >> release-notes.txt
+            printf '\n<!-- android-pending:%s:%s -->\n' "$GITHUB_RUN_ID" "$RELEASE_COMMIT" >> release-notes.txt
+            printf 'Для локальной подписи и публикации на Mac выполните `python3 cross-platform/scripts/publish-release.py %s --publish`\n' "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
           fi
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             test "$draft" = true || { echo 'Refusing to overwrite an already published release'; exit 1; }
